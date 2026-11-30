@@ -1,5 +1,7 @@
 import * as vscode from 'vscode';
 import { DockerController } from '../docker/dockerController';
+import { isDaemonUnavailableOutput } from '../docker/dockerDaemon';
+import { formatPortsLog } from '../docker/dockerPorts';
 import { ChatController } from '../chat/controller';
 import { PREDEFINED_CONTEXTS } from '../context/contextManager';
 import { buildPrompt } from '../context/promptBuilder';
@@ -79,6 +81,12 @@ export class DeploymentsViewProvider implements vscode.WebviewViewProvider {
             return;
         }
 
+        // Make sure the Docker engine is up before involving Shai or compose
+        if (!(await this.ensureDockerRunning(webview))) {
+            webview.postMessage({ type: 'deployResult', success: false, exitCode: -1 });
+            return;
+        }
+
         // Ask Shai to deploy the docker application
         const folder = this.extractFolder(filePath);
         await this.askShaiWithDockerComposeContext(
@@ -108,11 +116,104 @@ export class DeploymentsViewProvider implements vscode.WebviewViewProvider {
             });
         }
 
+        // Docker daemon went away between the check and the deploy
+        if (!result.success && isDaemonUnavailableOutput(result.output)) {
+            void this.offerToStartDocker(webview, false);
+        }
+
         webview.postMessage({
             type: 'deployResult',
             success: result.success,
             exitCode: result.exitCode,
         });
+
+        // Show the host ports the deployed containers listen on
+        if (result.success) {
+            const ports = await this._dockerController.getPublishedPorts(filePath);
+            webview.postMessage({ type: 'log', data: `\n${formatPortsLog(ports)}` });
+            webview.postMessage({ type: 'ports', file: filePath, ports });
+        }
+    }
+
+    /**
+     * Check that the Docker daemon is reachable. When it is not, explain why
+     * the deployment cannot run and offer to start Docker; if the user
+     * accepts, wait for the daemon to come up.
+     * Returns true when deployment can proceed.
+     */
+    private async ensureDockerRunning(webview: vscode.Webview): Promise<boolean> {
+        webview.postMessage({ type: 'log', data: 'Checking that Docker is running\u2026\n' });
+        const check = await this._dockerController.checkDaemon();
+
+        switch (check.state) {
+            case 'running':
+                return true;
+            case 'not-installed': {
+                const msg = 'Docker is not installed (or not on the PATH) in the environment used for deployments. '
+                    + 'Install Docker (or enable the WSL integration in Docker Desktop settings) and try again.';
+                webview.postMessage({ type: 'log', data: `${check.output.trim()}\n` });
+                webview.postMessage({ type: 'error', message: msg });
+                vscode.window.showErrorMessage(msg);
+                return false;
+            }
+            case 'unknown':
+                // Could not tell for sure: let the deployment try and report its own errors
+                webview.postMessage({ type: 'log', data: `Could not verify the Docker engine state:\n${check.output.trim()}\n` });
+                return true;
+            case 'not-running':
+                webview.postMessage({ type: 'log', data: `${check.output.trim()}\n` });
+                return this.offerToStartDocker(webview, true);
+        }
+    }
+
+    /**
+     * Tell the user the Docker engine is not running and propose to start it.
+     * When `waitForIt` is true, waits until the daemon answers and returns
+     * whether it did.
+     */
+    private async offerToStartDocker(webview: vscode.Webview, waitForIt: boolean): Promise<boolean> {
+        const explanation = 'Docker is not running: the Docker engine (daemon) must be started before the application can be deployed.';
+        webview.postMessage({ type: 'error', message: explanation });
+
+        const options = this._dockerController.getStartOptions();
+        if (options.length === 0) {
+            vscode.window.showErrorMessage(`${explanation} Please start Docker and deploy again.`);
+            return false;
+        }
+
+        const choice = await vscode.window.showWarningMessage(
+            `${explanation} Do you want to start Docker now?`,
+            ...options.map(o => o.label),
+        );
+        const option = options.find(o => o.label === choice);
+        if (!option) {
+            webview.postMessage({ type: 'log', data: 'Deployment cancelled: Docker is not running.\n' });
+            return false;
+        }
+
+        option.run();
+        if (!waitForIt) {
+            webview.postMessage({ type: 'log', data: 'Docker is starting. Click Deploy again once it is ready.\n' });
+            return false;
+        }
+
+        webview.postMessage({
+            type: 'log',
+            data: 'Waiting for Docker to start (enter your password in the "Start Docker" terminal if asked)\u2026\n',
+        });
+        const ready = await vscode.window.withProgress(
+            { location: vscode.ProgressLocation.Notification, title: 'Waiting for Docker to start\u2026', cancellable: true },
+            (_progress, token) => this._dockerController.waitForDaemon(120_000, 3_000, () => token.isCancellationRequested),
+        );
+
+        if (ready) {
+            webview.postMessage({ type: 'log', data: 'Docker is running. Deploying\u2026\n' });
+            return true;
+        }
+        const msg = 'Docker did not start in time. Check the "Start Docker" terminal, then click Deploy again.';
+        webview.postMessage({ type: 'error', message: msg });
+        vscode.window.showErrorMessage(msg);
+        return false;
     }
 
     /**
@@ -429,6 +530,7 @@ export class DeploymentsViewProvider implements vscode.WebviewViewProvider {
 
         let currentFiles = [];
         let fileStatuses = {};
+        let runtimePorts = {};
 
         function escapeHtml(text) {
             const d = document.createElement('div');
@@ -520,6 +622,30 @@ export class DeploymentsViewProvider implements vscode.WebviewViewProvider {
                     li.appendChild(svcList);
                 }
 
+                // Ports actually listening after a deployment
+                var live = runtimePorts[f.filePath];
+                if (live && (status === 'running')) {
+                    var portsDiv = document.createElement('div');
+                    portsDiv.className = 'live-ports';
+                    portsDiv.style.width = '100%';
+                    portsDiv.style.marginTop = '4px';
+                    var title = document.createElement('div');
+                    title.textContent = live.length ? 'Listening ports:' : 'No port published on the host.';
+                    portsDiv.appendChild(title);
+                    live.forEach(function(p) {
+                        var row = document.createElement('div');
+                        row.style.paddingLeft = '12px';
+                        row.appendChild(document.createTextNode(p.service + ' → '));
+                        var a = document.createElement('a');
+                        a.href = p.url;
+                        a.textContent = p.url;
+                        row.appendChild(a);
+                        row.appendChild(document.createTextNode(' (container ' + p.targetPort + '/' + p.protocol + ')'));
+                        portsDiv.appendChild(row);
+                    });
+                    li.appendChild(portsDiv);
+                }
+
                 fileListEl.appendChild(li);
             });
         }
@@ -581,6 +707,10 @@ export class DeploymentsViewProvider implements vscode.WebviewViewProvider {
                             break;
                         }
                     }
+                    break;
+                case 'ports':
+                    runtimePorts[msg.file] = msg.ports || [];
+                    renderFiles(currentFiles);
                     break;
                 case 'warning':
                     showMessage(msg.message || 'Warning', 'warning');

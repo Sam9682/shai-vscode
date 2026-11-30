@@ -1,8 +1,16 @@
 import * as vscode from 'vscode';
 import * as os from 'os';
 import * as path from 'path';
+import * as fs from 'fs';
 import { spawn, ChildProcess } from 'child_process';
 import { shouldUseWSL, shaiPathToUri, windowsToWSLPath, wslCommand } from '../platform/wsl';
+import {
+  DockerDaemonCheck,
+  LINUX_START_DOCKER_SCRIPT,
+  classifyDockerInfo,
+  interactiveScript,
+} from './dockerDaemon';
+import { PublishedPort, parseComposePsPorts, resolveComposeVars } from './dockerPorts';
 import {
   ComposeFileInfo,
   ComposeServiceInfo,
@@ -19,6 +27,17 @@ const COMPOSE_FILE_PATTERNS = [
   'compose.yml',
   'compose.yaml',
 ];
+
+/** Timeout of the `docker info` daemon check */
+const DAEMON_CHECK_TIMEOUT = 20_000;
+
+/** A way to start the Docker engine, offered to the user. */
+export interface DockerStartOption {
+  /** Button label shown to the user */
+  label: string;
+  /** Starts the engine (opens a terminal or launches Docker Desktop) */
+  run: () => void;
+}
 
 /** 10-minute timeout for deploy processes */
 const DEPLOY_TIMEOUT = 600_000;
@@ -150,7 +169,11 @@ export class DockerController implements IDockerController {
       // filePath is an fsPath; map it back to the workspace's scheme (remote/WSL aware)
       const fileUri = shaiPathToUri(filePath);
       const content = (await vscode.workspace.fs.readFile(fileUri)).toString();
-      return DockerController.extractServices(content);
+      // Show "${HTTP_PORT:-5000}:5000" as "5000:5000"
+      return DockerController.extractServices(content).map(s => ({
+        ...s,
+        ports: s.ports.map(p => resolveComposeVars(p)),
+      }));
     } catch {
       return [];
     }
@@ -453,6 +476,50 @@ export class DockerController implements IDockerController {
     });
   }
 
+  /**
+   * Ports actually published on the host by the running containers of a
+   * compose file (`docker compose ps --format json`).
+   */
+  async getPublishedPorts(filePath: string): Promise<PublishedPort[]> {
+    const workspaceRoot = this.getWorkspaceRoot();
+    if (!workspaceRoot) {
+      return [];
+    }
+    const resolvedPath = path.resolve(workspaceRoot, filePath);
+    const normalizedRoot = path.resolve(workspaceRoot);
+    if (!resolvedPath.startsWith(normalizedRoot + path.sep) && resolvedPath !== normalizedRoot) {
+      return [];
+    }
+
+    const args = ['compose', '-f', resolvedPath, 'ps', '--format', 'json'];
+    return new Promise<PublishedPort[]>((resolve) => {
+      let stdout = '';
+      let settled = false;
+      let timer: NodeJS.Timeout | undefined;
+      const settle = (ports: PublishedPort[]) => {
+        if (!settled) {
+          settled = true;
+          if (timer) { clearTimeout(timer); }
+          resolve(ports);
+        }
+      };
+      let child: ChildProcess;
+      try {
+        child = this.spawnDockerCommand(args, workspaceRoot, resolvedPath);
+      } catch {
+        settle([]);
+        return;
+      }
+      timer = setTimeout(() => {
+        try { child.kill('SIGTERM'); } catch { /* already exited */ }
+        settle(parseComposePsPorts(stdout));
+      }, DAEMON_CHECK_TIMEOUT);
+      child.stdout?.on('data', (d: Buffer) => { stdout += d.toString(); });
+      child.on('error', () => settle([]));
+      child.on('close', () => settle(parseComposePsPorts(stdout)));
+    });
+  }
+
   async stop(filePath: string): Promise<StopResult> {
     const workspaceRoot = this.getWorkspaceRoot();
     if (!workspaceRoot) {
@@ -523,6 +590,137 @@ export class DockerController implements IDockerController {
         }
       });
     });
+  }
+
+  /**
+   * Check whether the Docker daemon is reachable (`docker info`), through
+   * WSL when docker commands are routed there.
+   */
+  async checkDaemon(): Promise<DockerDaemonCheck> {
+    const useWSL = this.shouldUseWSL();
+    let command: string;
+    let args: string[];
+    if (useWSL) {
+      ({ command, args } = wslCommand('docker info --format "{{.ServerVersion}}"'));
+    } else {
+      command = 'docker';
+      args = ['info', '--format', '{{.ServerVersion}}'];
+    }
+
+    return new Promise<DockerDaemonCheck>((resolve) => {
+      let output = '';
+      let settled = false;
+      const settle = (r: DockerDaemonCheck) => {
+        if (!settled) {
+          settled = true;
+          if (timer) { clearTimeout(timer); }
+          resolve(r);
+        }
+      };
+      let timer: NodeJS.Timeout | undefined;
+
+      let child: ChildProcess;
+      try {
+        child = spawn(command, args, { shell: false, windowsHide: true });
+      } catch (err: unknown) {
+        settle({ state: 'unknown', output: err instanceof Error ? err.message : String(err) });
+        return;
+      }
+      timer = setTimeout(() => {
+        try { child.kill('SIGTERM'); } catch { /* already exited */ }
+        settle({ state: 'unknown', output: output + '\nDocker check timed out.' });
+      }, DAEMON_CHECK_TIMEOUT);
+      child.stdout?.on('data', (d: Buffer) => { output += d.toString(); });
+      child.stderr?.on('data', (d: Buffer) => { output += d.toString(); });
+      child.on('error', (err: NodeJS.ErrnoException) => {
+        settle({
+          state: err.code === 'ENOENT' && !useWSL ? 'not-installed' : 'unknown',
+          output: err.message,
+        });
+      });
+      child.on('close', (code: number | null) => {
+        settle({ state: classifyDockerInfo(code ?? -1, output), output });
+      });
+    });
+  }
+
+  /** Poll `docker info` until the daemon answers or `timeoutMs` elapses. */
+  async waitForDaemon(timeoutMs = 120_000, intervalMs = 3_000, isCancelled?: () => boolean): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (isCancelled?.()) {
+        return false;
+      }
+      if ((await this.checkDaemon()).state === 'running') {
+        return true;
+      }
+      await new Promise(r => setTimeout(r, intervalMs));
+    }
+    return false;
+  }
+
+  /** Path of Docker Desktop's executable, if installed (Windows host or WSL). */
+  private findDockerDesktop(): string | undefined {
+    const candidates: string[] = [];
+    if (os.platform() === 'win32') {
+      const pf = process.env['ProgramFiles'] || 'C:\\Program Files';
+      candidates.push(path.win32.join(pf, 'Docker', 'Docker', 'Docker Desktop.exe'));
+    } else if (os.platform() === 'linux' && process.env['WSL_DISTRO_NAME']) {
+      candidates.push('/mnt/c/Program Files/Docker/Docker/Docker Desktop.exe');
+    }
+    return candidates.find(p => {
+      try { return fs.existsSync(p); } catch { return false; }
+    });
+  }
+
+  /**
+   * The ways to start Docker that make sense on this machine, best first.
+   */
+  getStartOptions(): DockerStartOption[] {
+    const options: DockerStartOption[] = [];
+    const useWSL = this.shouldUseWSL();
+    const desktop = this.findDockerDesktop();
+
+    if (desktop) {
+      options.push({
+        label: 'Start Docker Desktop',
+        run: () => {
+          const child = spawn(desktop, [], { detached: true, stdio: 'ignore', shell: false });
+          child.on('error', (err) => {
+            vscode.window.showErrorMessage(`Could not start Docker Desktop: ${err.message}`);
+          });
+          child.unref();
+        },
+      });
+    }
+
+    if (os.platform() === 'darwin' && !useWSL) {
+      options.push({
+        label: 'Start Docker Desktop',
+        run: () => {
+          spawn('open', ['-a', 'Docker'], { detached: true, stdio: 'ignore' }).unref();
+        },
+      });
+    } else if (useWSL || os.platform() === 'linux') {
+      options.push({
+        label: useWSL ? 'Start Docker service (WSL)' : 'Start Docker service',
+        run: () => {
+          const script = interactiveScript(LINUX_START_DOCKER_SCRIPT);
+          let shellPath: string;
+          let shellArgs: string[];
+          if (useWSL && os.platform() === 'win32') {
+            ({ command: shellPath, args: shellArgs } = wslCommand(script));
+          } else {
+            shellPath = 'bash';
+            shellArgs = ['-lc', script];
+          }
+          const terminal = vscode.window.createTerminal({ name: 'Start Docker', shellPath, shellArgs });
+          terminal.show();
+        },
+      });
+    }
+
+    return options;
   }
 
   getStatus(filePath: string): DeploymentStatus {
