@@ -6,6 +6,13 @@ import { getShaiWorkingDir, getWorkspaceFolderPath, shouldUseWSL, wslCommand, wi
 // Re-exported for existing importers (views).
 export { getShaiWorkingDir, windowsToWSLPath };
 
+/**
+ * Longest prompt passed as a `--prompt` argument. Windows caps a whole
+ * command line at 32767 chars (and the WSL wrapper and shell quoting add
+ * to it); Linux caps a single argument at 128 KiB.
+ */
+const MAX_PROMPT_ARG_LENGTH = os.platform() === 'win32' ? 24_000 : 100_000;
+
 export interface StreamingResponse {
   id: string;
   type: 'progress' | 'complete' | 'error';
@@ -142,6 +149,20 @@ IMPORTANT: When suggesting VS Code actions or commands, format them using this s
 This will be converted into clickable buttons in the UI.
 Files and directories are NOT actions: always write them as markdown links with an absolute file:// target, e.g. [README.md](file:///absolute/path/README.md), never as buttons, bare names or inline code.`;
 
+    // The prompt normally goes on the command line (--prompt), but command
+    // lines are size-limited (~32 KB on Windows, spawn fails with E2BIG).
+    // Past that size, send it through stdin (which shai reads as a user
+    // message, before any attached files) and keep --prompt short.
+    const promptViaStdin = !useServer && contextualMessage.length > MAX_PROMPT_ARG_LENGTH;
+    const promptArg = promptViaStdin
+      ? 'Follow the instructions given in the next message.'
+      : contextualMessage;
+    const stdinPayload = promptViaStdin
+      ? (attachmentBlock ? `${contextualMessage}
+
+${attachmentBlock}` : contextualMessage)
+      : attachmentBlock;
+
     let command: string;
     let args: string[];
     let cwd: string;
@@ -172,12 +193,12 @@ Files and directories are NOT actions: always write them as markdown links with 
         // reads it back from this file to send SIGINT inside WSL.
         pidFile = `/tmp/shai-vscode-${this.generateId()}.pid`;
         const pf = StreamingChatSession.escapeShellArg(pidFile);
-        ({ command, args } = wslCommand(`${autopilotPrefix}cd ${StreamingChatSession.escapeShellArg(cwd)} && echo $$ > ${pf} && exec ${StreamingChatSession.escapeShellArg(shaiCommand)} --prompt ${StreamingChatSession.escapeShellArg(contextualMessage)}`));
+        ({ command, args } = wslCommand(`${autopilotPrefix}cd ${StreamingChatSession.escapeShellArg(cwd)} && echo $$ > ${pf} && exec ${StreamingChatSession.escapeShellArg(shaiCommand)} --prompt ${StreamingChatSession.escapeShellArg(promptArg)}`));
       } else {
         cwd = workspaceFolder;
         command = shaiCommand;
         // shai >= 0.2 treats a bare positional as a subcommand; use headless --prompt
-        args = ['--prompt', contextualMessage];
+        args = ['--prompt', promptArg];
       }
     // if the user has opted into server mode we bypass the shell call and
     // instead talk to the HTTP/SSE endpoint.  this keeps a single process
@@ -214,8 +235,8 @@ Files and directories are NOT actions: always write them as markdown links with 
       // shai reads piped stdin and sends it as a second user message after
       // --prompt: attached files go there, free of command-line length limits.
       child.stdin.on('error', () => { /* shai exited early: ignore EPIPE */ });
-      if (attachmentBlock) {
-        child.stdin.end(attachmentBlock, 'utf8');
+      if (stdinPayload) {
+        child.stdin.end(stdinPayload, 'utf8');
       } else {
         child.stdin.end();
       }

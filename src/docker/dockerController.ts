@@ -8,6 +8,7 @@ import {
   DockerDaemonCheck,
   LINUX_START_DOCKER_SCRIPT,
   classifyDockerInfo,
+  dockerNotRunningMessage,
   interactiveScript,
 } from './dockerDaemon';
 import { PublishedPort, parseComposePsPorts, resolveComposeVars } from './dockerPorts';
@@ -671,6 +672,16 @@ export class DockerController implements IDockerController {
     return candidates.find(p => {
       try { return fs.existsSync(p); } catch { return false; }
     });
+  }
+
+  /** Explanation of how to start Docker in the environment docker runs in. */
+  getNotRunningMessage(): string {
+    if (this.shouldUseWSL() || (os.platform() === 'linux' && process.env['WSL_DISTRO_NAME'])) {
+      return dockerNotRunningMessage('wsl');
+    }
+    if (os.platform() === 'darwin') { return dockerNotRunningMessage('darwin'); }
+    if (os.platform() === 'win32') { return dockerNotRunningMessage('windows'); }
+    return dockerNotRunningMessage('linux');
   }
 
   /**

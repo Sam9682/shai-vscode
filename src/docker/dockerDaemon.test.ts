@@ -25,5 +25,11 @@ describe('docker daemon diagnosis', () => {
       'not-installed',
     );
     assert.strictEqual(classifyDockerInfo(1, 'something else'), 'unknown');
+    // `docker info --format` exits 0 even when the daemon is unreachable
+    assert.strictEqual(
+      classifyDockerInfo(0, '\nCannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n'),
+      'not-running',
+    );
+    assert.strictEqual(classifyDockerInfo(0, '\n'), 'unknown');
   });
 });

@@ -172,12 +172,13 @@ export class DeploymentsViewProvider implements vscode.WebviewViewProvider {
      * whether it did.
      */
     private async offerToStartDocker(webview: vscode.Webview, waitForIt: boolean): Promise<boolean> {
-        const explanation = 'Docker is not running: the Docker engine (daemon) must be started before the application can be deployed.';
+        const explanation = this._dockerController.getNotRunningMessage();
         webview.postMessage({ type: 'error', message: explanation });
+        webview.postMessage({ type: 'log', data: `\n[Docker] ${explanation}\n` });
 
         const options = this._dockerController.getStartOptions();
         if (options.length === 0) {
-            vscode.window.showErrorMessage(`${explanation} Please start Docker and deploy again.`);
+            vscode.window.showErrorMessage(`${explanation} Then deploy again.`);
             return false;
         }
 
