@@ -57,8 +57,9 @@
         },
         {
           "id": "shai-deployments-view",
-          "name": "Deployments",
-          "type": "webview"
+          "name": "Docker Deployment by AI Agent",
+          "type": "webview",
+          "visibility": "collapsed"
         }
       ]
     },
@@ -77,12 +78,12 @@
       },
       {
         "command": "shai-vscode.auth",
-        "title": "Shai: Profile configuration (auth.config)",
+        "title": "Shai: Profile configuration (auth.config.json)",
         "icon": "$(key)"
       },
       {
         "command": "shai-vscode.openDeployments",
-        "title": "Shai: Open Deployments"
+        "title": "Shai: Open Docker Deployment by AI Agent"
       },
       {
         "command": "shai-vscode.openContextEditor",
@@ -146,6 +147,7 @@
     }
   },
   "scripts": {
+    "vscode:prepublish": "npm run compile",
     "compile": "npx tsc -p ./",
     "watch": "npx tsc -watch -p ./",
     "test": "mocha --config .mocharc.json --node-option=no-warnings=MODULE_TYPELESS_PACKAGE_JSON",

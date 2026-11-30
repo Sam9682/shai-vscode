@@ -96,7 +96,7 @@ export class ContextManager {
     addTurn(role: 'user' | 'assistant', content: string): void {
         this.state.turns.push({ role, content, timestamp: Date.now() });
         if (this.state.turns.length > MAX_TURNS) {
-            this.trimAndSummarize();
+            this.trimOldTurns();
         }
         this.save();
     }
@@ -218,19 +218,13 @@ export class ContextManager {
     // Private
     // ------------------------------------------------------------------
 
-    private trimAndSummarize(): void {
-        const overflow = this.state.turns.splice(0, this.state.turns.length - TRIM_TO);
-        if (overflow.length === 0) {
-            return;
-        }
-        const date = new Date().toISOString().slice(0, 16).replace('T', ' ');
-        const condensed = overflow
-            .map(e => `${e.role === 'user' ? 'User' : 'Assistant'}: ${e.content}`)
-            .join('\n');
-        const block = `[Auto-summary — ${date}]\n${condensed}`;
-        this.state.summary = this.state.summary
-            ? `${this.state.summary}\n\n${block}`
-            : block;
+    /**
+     * Drop the oldest turns so that only the TRIM_TO most recent remain.
+     * The dropped turns are discarded (not copied into the summary), so the
+     * prompt size stays bounded; the summary is only changed by the user.
+     */
+    private trimOldTurns(): void {
+        this.state.turns.splice(0, this.state.turns.length - TRIM_TO);
     }
 
     private save(): void {

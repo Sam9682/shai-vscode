@@ -11,7 +11,7 @@ import {
   dockerNotRunningMessage,
   interactiveScript,
 } from './dockerDaemon';
-import { PublishedPort, parseComposePsPorts, resolveComposeVars } from './dockerPorts';
+import { PublishedPort, countRunningContainers, parseComposePsPorts, resolveComposeVars } from './dockerPorts';
 import {
   ComposeFileInfo,
   ComposeServiceInfo,
@@ -478,47 +478,91 @@ export class DockerController implements IDockerController {
   }
 
   /**
-   * Ports actually published on the host by the running containers of a
-   * compose file (`docker compose ps --format json`).
+   * Run `docker compose -f <file> ps --format json` and return its stdout,
+   * or undefined when the state could not be read (docker missing, daemon
+   * down, non-zero exit, timeout).
    */
-  async getPublishedPorts(filePath: string): Promise<PublishedPort[]> {
+  private runComposePs(filePath: string): Promise<string | undefined> {
     const workspaceRoot = this.getWorkspaceRoot();
     if (!workspaceRoot) {
-      return [];
+      return Promise.resolve(undefined);
     }
     const resolvedPath = path.resolve(workspaceRoot, filePath);
     const normalizedRoot = path.resolve(workspaceRoot);
     if (!resolvedPath.startsWith(normalizedRoot + path.sep) && resolvedPath !== normalizedRoot) {
-      return [];
+      return Promise.resolve(undefined);
     }
 
     const args = ['compose', '-f', resolvedPath, 'ps', '--format', 'json'];
-    return new Promise<PublishedPort[]>((resolve) => {
+    return new Promise<string | undefined>((resolve) => {
       let stdout = '';
       let settled = false;
       let timer: NodeJS.Timeout | undefined;
-      const settle = (ports: PublishedPort[]) => {
+      const settle = (out: string | undefined) => {
         if (!settled) {
           settled = true;
           if (timer) { clearTimeout(timer); }
-          resolve(ports);
+          resolve(out);
         }
       };
       let child: ChildProcess;
       try {
         child = this.spawnDockerCommand(args, workspaceRoot, resolvedPath);
       } catch {
-        settle([]);
+        settle(undefined);
         return;
       }
       timer = setTimeout(() => {
         try { child.kill('SIGTERM'); } catch { /* already exited */ }
-        settle(parseComposePsPorts(stdout));
+        settle(undefined);
       }, DAEMON_CHECK_TIMEOUT);
       child.stdout?.on('data', (d: Buffer) => { stdout += d.toString(); });
-      child.on('error', () => settle([]));
-      child.on('close', () => settle(parseComposePsPorts(stdout)));
+      child.on('error', () => settle(undefined));
+      child.on('close', (code: number | null) => settle(code === 0 ? stdout : undefined));
     });
+  }
+
+  /**
+   * Ports actually published on the host by the running containers of a
+   * compose file (`docker compose ps --format json`).
+   */
+  async getPublishedPorts(filePath: string): Promise<PublishedPort[]> {
+    return parseComposePsPorts((await this.runComposePs(filePath)) ?? '');
+  }
+
+  /**
+   * Ask Docker whether the compose project of `filePath` is running, and
+   * sync the in-memory status with the answer. This catches deployments
+   * started outside the panel (terminal, Shai, before VS Code was opened)
+   * and survives a reload of the panel.
+   *
+   * - an operation in progress (deploying / stopping) is left untouched;
+   * - at least one running container  -> 'running';
+   * - none running                     -> 'idle' (a previous 'error' is kept);
+   * - state unreadable (daemon down)   -> status left as it is.
+   */
+  async refreshStatus(filePath: string): Promise<{ status: DeploymentStatus; ports: PublishedPort[] }> {
+    const current = this.getStatus(filePath);
+    if (current === 'deploying' || current === 'stopping') {
+      return { status: current, ports: [] };
+    }
+    const out = await this.runComposePs(filePath);
+    if (out === undefined) {
+      return { status: current, ports: [] };
+    }
+    // An operation may have started while `ps` was running
+    const now = this.getStatus(filePath);
+    if (now === 'deploying' || now === 'stopping') {
+      return { status: now, ports: [] };
+    }
+    let status: DeploymentStatus;
+    if (countRunningContainers(out) > 0) {
+      status = 'running';
+    } else {
+      status = now === 'error' ? 'error' : 'idle';
+    }
+    this.statusMap.set(filePath, status);
+    return { status, ports: status === 'running' ? parseComposePsPorts(out) : [] };
   }
 
   async stop(filePath: string): Promise<StopResult> {

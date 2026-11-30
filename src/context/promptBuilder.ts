@@ -36,7 +36,9 @@ export function buildPreContext(workingDir?: string): string {
  * Build the enriched prompt sent to shai.
  *
  * The prompt is structured as follows (the <context> block is omitted when
- * there is no summary and no recent turns):
+ * there is no summary and no recent turns; ALWAYS_PRE_CONTEXT is omitted when
+ * options.includePreContext is false, and the <system> block when it is then
+ * empty):
  *
  *   <system>
  *   {ALWAYS_PRE_CONTEXT}
@@ -55,28 +57,45 @@ export function buildPreContext(workingDir?: string): string {
  *
  *   {userMessage}
  */
+export interface BuildPromptOptions {
+    /**
+     * Include ALWAYS_PRE_CONTEXT (file-link rules + working directory).
+     * Defaults to true. Set to false for short, non-chat requests (e.g. the
+     * Deployments panel) to keep the prompt small.
+     */
+    includePreContext?: boolean;
+}
+
 export function buildPrompt(
     summary: string,
     recentTurns: ContextEntry[],
     userMessage: string,
     systemPrompt: string = '',
-    workingDir?: string
+    workingDir?: string,
+    options: BuildPromptOptions = {}
 ): string {
+    const includePreContext = options.includePreContext ?? true;
     const hasSummary      = summary.trim().length > 0;
     const hasTurns        = recentTurns.length > 0;
     const hasSystemPrompt = systemPrompt.trim().length > 0;
 
     const parts: string[] = [];
 
-    // The pre-context is always present, so the <system> block is always emitted.
-    parts.push('<system>');
-    parts.push(buildPreContext(workingDir));
-    if (hasSystemPrompt) {
+    // The <system> block is emitted whenever it has some content.
+    if (includePreContext || hasSystemPrompt) {
+        parts.push('<system>');
+        if (includePreContext) {
+            parts.push(buildPreContext(workingDir));
+        }
+        if (hasSystemPrompt) {
+            if (includePreContext) {
+                parts.push('');
+            }
+            parts.push(systemPrompt.trim());
+        }
+        parts.push('</system>');
         parts.push('');
-        parts.push(systemPrompt.trim());
     }
-    parts.push('</system>');
-    parts.push('');
 
     if (hasSummary || hasTurns) {
         parts.push('<context>');

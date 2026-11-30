@@ -153,7 +153,11 @@ Files and directories are NOT actions: always write them as markdown links with 
     // lines are size-limited (~32 KB on Windows, spawn fails with E2BIG).
     // Past that size, send it through stdin (which shai reads as a user
     // message, before any attached files) and keep --prompt short.
-    const promptViaStdin = !useServer && contextualMessage.length > MAX_PROMPT_ARG_LENGTH;
+    // Under WSL the prompt is shell-quoted (each ' becomes 4 chars): measure that.
+    const promptArgLength = useWSL
+      ? StreamingChatSession.escapeShellArg(contextualMessage).length
+      : contextualMessage.length;
+    const promptViaStdin = !useServer && promptArgLength > MAX_PROMPT_ARG_LENGTH;
     const promptArg = promptViaStdin
       ? 'Follow the instructions given in the next message.'
       : contextualMessage;

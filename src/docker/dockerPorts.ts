@@ -25,17 +25,19 @@ interface PsPublisher {
 interface PsEntry {
   Service?: string;
   Name?: string;
+  /** Container state: "running", "exited", "restarting", ... */
+  State?: string;
   Publishers?: PsPublisher[] | null;
 }
 
 const HTTPS_TARGET_PORTS = new Set([443, 8443]);
 
 /**
- * Parse `docker compose ps --format json` output. Older Compose versions print
- * one JSON array, newer ones print one JSON object per line: both are handled.
- * Ports bound on both IPv4 and IPv6 are reported once.
+ * Parse `docker compose ps --format json` output into its entries. Older
+ * Compose versions print one JSON array, newer ones print one JSON object per
+ * line: both are handled. Non-JSON lines (warnings) are ignored.
  */
-export function parseComposePsPorts(output: string): PublishedPort[] {
+function parseComposePsEntries(output: string): PsEntry[] {
   const entries: PsEntry[] = [];
   const trimmed = output.trim();
   if (!trimmed) {
@@ -62,6 +64,25 @@ export function parseComposePsPorts(output: string): PublishedPort[] {
       }
     }
   }
+  return entries;
+}
+
+/**
+ * Number of containers of a compose project that are running, from
+ * `docker compose ps --format json` output.
+ */
+export function countRunningContainers(output: string): number {
+  return parseComposePsEntries(output)
+    .filter(e => (e.State ?? '').toLowerCase() === 'running')
+    .length;
+}
+
+/**
+ * Parse `docker compose ps --format json` output into the ports published on
+ * the host. Ports bound on both IPv4 and IPv6 are reported once.
+ */
+export function parseComposePsPorts(output: string): PublishedPort[] {
+  const entries = parseComposePsEntries(output);
 
   const seen = new Set<string>();
   const ports: PublishedPort[] = [];

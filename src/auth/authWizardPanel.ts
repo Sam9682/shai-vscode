@@ -347,7 +347,7 @@ function getWizardHtml(nonce: string, cspSource: string): string {
 
   <fieldset>
     <legend>Profiles</legend>
-    <p class="hint">Select a profile in <code>auth.config</code>, activate it, or delete (keep at least one). Use <strong>+</strong> to add a profile.</p>
+    <p class="hint">Select a profile in <code>auth.config.json</code>, activate it, or delete (keep at least one). Use <strong>+</strong> to add a profile.</p>
     <ul class="list-profiles" id="existingList"></ul>
     <div class="profile-actions">
       <div class="profile-actions-left">

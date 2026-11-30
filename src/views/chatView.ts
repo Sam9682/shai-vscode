@@ -1,5 +1,7 @@
 import * as vscode from 'vscode';
+import * as fs from 'fs';
 import { ChatController } from '../chat/controller';
+import { describeActiveProfile, getAuthConfigPath, loadAuthConfig } from '../auth/authConfig';
 import { ReasoningViewProvider } from './reasoningView';
 import { buildPrompt } from '../context/promptBuilder';
 import { getShaiWorkingDir, ShaiStoppedError } from '../chat/streaming';
@@ -12,13 +14,51 @@ function asUriList(value: unknown): string[] {
     return Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string' && v.length > 0) : [];
 }
 
-/** Sends the picked files back to the webview as attachment chips. */
-function postAttachments(webview: vscode.Webview, uris: vscode.Uri[]): void {
+/**
+ * Sends the picked files back to the webview as attachment chips, for the
+ * chat tab that asked for them (`tabId`; the active tab when absent).
+ */
+function postAttachments(webview: vscode.Webview, uris: vscode.Uri[], tabId?: unknown): void {
     if (uris.length === 0) { return; }
     webview.postMessage({
         type: 'attachmentsAdded',
+        tabId: typeof tabId === 'string' ? tabId : undefined,
         files: uris.map(u => ({ uri: u.toString(), name: u.path.split('/').pop() || u.path })),
     });
+}
+
+/**
+ * Tell the webview which profile / LLM shai CLI will use (the selected
+ * profile of auth.config.json). No secret is sent.
+ */
+export function postActiveProfile(webview: vscode.Webview): void {
+    let configPath = '';
+    try {
+        configPath = getAuthConfigPath();
+        const profile = describeActiveProfile(loadAuthConfig());
+        webview.postMessage(profile
+            ? { type: 'activeProfile', profile, configPath }
+            : { type: 'activeProfile', error: 'No profile is configured.', configPath });
+    } catch (err: any) {
+        webview.postMessage({ type: 'activeProfile', error: err?.message || String(err), configPath });
+    }
+}
+
+/**
+ * Re-send the active profile whenever auth.config.json changes (profile
+ * activated / edited in the auth wizard or by shai CLI). Uses stat polling,
+ * which also works on \\wsl.localhost paths. Returns a disposable.
+ */
+function watchAuthConfig(onChange: () => void): vscode.Disposable {
+    let configPath: string;
+    try {
+        configPath = getAuthConfigPath();
+    } catch {
+        return new vscode.Disposable(() => { /* nothing watched */ });
+    }
+    const listener = () => onChange();
+    fs.watchFile(configPath, { interval: 3000, persistent: false }, listener);
+    return new vscode.Disposable(() => fs.unwatchFile(configPath, listener));
 }
 
 /**
@@ -36,14 +76,14 @@ export async function handleAttachmentMessage(message: any, webview: vscode.Webv
                 title: 'Attach files to your Shai request',
                 defaultUri: vscode.workspace.workspaceFolders?.[0]?.uri,
             });
-            postAttachments(webview, picked ?? []);
+            postAttachments(webview, picked ?? [], message.tabId);
             return true;
         }
         case 'addActiveFile': {
             const uri = vscode.window.activeTextEditor?.document.uri
                 ?? vscode.window.visibleTextEditors[0]?.document.uri;
             if (uri && uri.scheme !== 'untitled') {
-                postAttachments(webview, [uri]);
+                postAttachments(webview, [uri], message.tabId);
             } else {
                 void vscode.window.showInformationMessage('No saved file is open in the editor.');
             }
@@ -63,7 +103,7 @@ export async function handleAttachmentMessage(message: any, webview: vscode.Webv
             if (uris.length === 0) {
                 void vscode.window.showInformationMessage('No open editors to attach.');
             }
-            postAttachments(webview, uris);
+            postAttachments(webview, uris, message.tabId);
             return true;
         }
         case 'dropUris': {
@@ -71,7 +111,7 @@ export async function handleAttachmentMessage(message: any, webview: vscode.Webv
             for (const raw of asUriList(message.uris)) {
                 try { uris.push(vscode.Uri.parse(raw, true)); } catch { /* ignore */ }
             }
-            postAttachments(webview, uris);
+            postAttachments(webview, uris, message.tabId);
             return true;
         }
     }
@@ -234,6 +274,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             if (webviewView.visible) {
                 this.restoreHistory(webviewView.webview);
                 this.sendActiveContext(webviewView.webview);
+                postActiveProfile(webviewView.webview);
             }
         });
 
@@ -244,7 +285,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             }
         });
 
-        webviewView.onDidDispose(() => { contextSub.dispose(); });
+        // Keep the profile / LLM header in sync with auth.config.json
+        const profileWatch = watchAuthConfig(() => {
+            if (this._view) {
+                postActiveProfile(this._view.webview);
+            }
+        });
+
+        webviewView.onDidDispose(() => { contextSub.dispose(); profileWatch.dispose(); });
 
         webviewView.webview.onDidReceiveMessage(async (message) => {
             try {
@@ -257,8 +305,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
                         const attachments = asUriList(message.attachments);
                         if (!text.trim() && attachments.length === 0) return;
                         const tabId = message.tabId || this._displayedContextId;
-                        webview.postMessage({ type: 'clearStreaming' });
-                        this.handleChatPromptForTab(text, webview, tabId, message.noExtraContext || false, message.autopilot || false, attachments);
+                        // Context chosen in this tab's own composer
+                        const contextId = typeof message.contextId === 'string'
+                            && PREDEFINED_CONTEXTS.some(c => c.id === message.contextId)
+                            ? message.contextId
+                            : this._displayedContextId;
+                        webview.postMessage({ type: 'clearStreaming', tabId });
+                        // The header shows the LLM this request is about to use
+                        postActiveProfile(webview);
+                        this.handleChatPromptForTab(text, webview, tabId, message.noExtraContext || false, message.autopilot || false, attachments, contextId);
                         break;
                     }
                     case 'clear': {
@@ -270,7 +325,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
                         const tabId = message.tabId || this._displayedContextId;
                         if (!this.controller.getStreamingSession(tabId).stop()) {
                             // Nothing running any more: just reset the button.
-                            webview.postMessage({ type: 'stopped' });
+                            webview.postMessage({ type: 'stopped', tabId });
                         }
                         break;
                     }
@@ -288,6 +343,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
                     case 'ready': {
                         this.sendActiveContext(webview);
                         this.sendContextList(webview);
+                        postActiveProfile(webview);
+                        break;
+                    }
+                    case 'refreshProfile': {
+                        postActiveProfile(webview);
                         break;
                     }
                     case 'shai-auth': {
@@ -339,10 +399,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         );
         const provider = new ChatViewProvider(extensionUri, chatController);
         panel.webview.html = provider.getHtmlContent(panel.webview);
+        const profileWatch = watchAuthConfig(() => postActiveProfile(panel.webview));
+        panel.onDidDispose(() => profileWatch.dispose());
         panel.webview.onDidReceiveMessage(async (data) => {
             if (await handleAttachmentMessage(data, panel.webview)) { return; }
             switch (data.type) {
+                case 'refreshProfile':
+                    postActiveProfile(panel.webview);
+                    break;
                 case 'chat-prompt':
+                    postActiveProfile(panel.webview);
                     await provider.handleChatPrompt(data.message || '', panel.webview, data.noExtraContext || false, data.autopilot || false, asUriList(data.attachments));
                     break;
                 case 'clear':
@@ -357,6 +423,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
                     provider.restoreHistory(panel.webview);
                     provider.sendActiveContext(panel.webview);
                     provider.sendContextList(panel.webview);
+                    postActiveProfile(panel.webview);
                     break;
                 case 'switchContext':
                     if (data.id) {
@@ -551,18 +618,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     // Tab-specific helpers (used by standalone panels with their own tabId)
     // ------------------------------------------------------------------
 
-    private async handleChatPromptForTab(message: string, webview: vscode.Webview, tabId: string, noExtraContext: boolean = false, autopilot: boolean = false, attachmentUris: string[] = []) {
+    /**
+     * Run a prompt for one chat tab. The tab's own history is used, with the
+     * system prompt of the context selected in that tab's composer
+     * (`systemPromptContextId`). Every message sent back carries `tabId`, so
+     * the answer lands in the tab that asked, even if another tab is shown.
+     */
+    private async handleChatPromptForTab(message: string, webview: vscode.Webview, tabId: string, noExtraContext: boolean = false, autopilot: boolean = false, attachmentUris: string[] = [], systemPromptContextId?: string) {
         const attachments = await resolveAttachments(attachmentUris);
         const attachmentBlock = buildAttachmentBlock(attachments);
         const cleanMessage = (message.trim() || 'Please look at the attached file(s).') + buildAttachmentNote(attachments);
         const contextManager = this.controller.getContextManager(tabId);
+        const systemPrompt = systemPromptContextId
+            ? this.controller.getContextManager(systemPromptContextId).getSystemPrompt()
+            : contextManager.getSystemPrompt();
         const enrichedMessage = noExtraContext
             ? cleanMessage
             : buildPrompt(
                 contextManager.getSummary(),
                 contextManager.getRecentTurns(),
                 cleanMessage,
-                contextManager.getSystemPrompt(),
+                systemPrompt,
                 getShaiWorkingDir()
             );
 
@@ -612,13 +688,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
                     }
                     // Surface the 'receiving' state on the chat indicator without
                     // adding chat content (reasoning routing unchanged). (Req 5.2)
-                    webview.postMessage({ type: 'streamingState', state: 'receiving' });
+                    webview.postMessage({ type: 'streamingState', state: 'receiving', tabId });
                 } else if (progress.type === 'complete') {
                     const cleanedAnswer = extractAndForwardReasoning(text);
                     const finalAnswer = cleanedAnswer.trim();
                     contextManager.addTurn('user', cleanMessage);
                     contextManager.addTurn('assistant', finalAnswer);
-                    webview.postMessage({ type: 'complete', data: finalAnswer });
+                    webview.postMessage({ type: 'complete', data: finalAnswer, tabId });
                 } else if (progress.type === 'error') {
                     if (ReasoningViewProvider.currentProvider) {
                         ReasoningViewProvider.currentProvider.appendReasoning(text);
@@ -636,10 +712,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             await this.controller.getStreamingSession(tabId).executeCommandWithStreaming(enrichedMessage, onProgress, this.controller.getInteractionMode(tabId), noExtraContext, autopilot, attachmentBlock);
         } catch (err: any) {
             if (err instanceof ShaiStoppedError) {
-                webview.postMessage({ type: 'stopped' });
+                webview.postMessage({ type: 'stopped', tabId });
                 return;
             }
-            webview.postMessage({ type: 'error', data: err?.message || String(err) });
+            webview.postMessage({ type: 'error', data: err?.message || String(err), tabId });
         }
     }
 
@@ -651,7 +727,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         } catch (err) {
             console.error('Error clearing session', err);
         }
-        webview.postMessage({ type: 'clearChat' });
+        webview.postMessage({ type: 'clearChat', tabId });
     }
 
     private sendActiveContextForTab(webview: vscode.Webview, tabId: string) {
@@ -678,6 +754,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     .tab.active { color: var(--vscode-tab-activeForeground, #fff); border-bottom-color: var(--vscode-tab-activeBorderTop, #007acc); background: var(--vscode-tab-activeBackground, #1e1e1e); }
     .tab .close-tab { font-size: 14px; margin-left: 4px; opacity: 0.4; cursor: pointer; }
     .tab .close-tab:hover { opacity: 1; }
+    /* A tab whose own request is still running */
+    .tab .tab-busy { width: 6px; height: 6px; border-radius: 50%; background: #d14545; animation: shai-blink 1s ease-in-out infinite; }
+
+    /* ---- Active profile / LLM used by shai CLI ---- */
+    .llm-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; padding: 5px 10px; font-size: 12px; flex-shrink: 0;
+        cursor: pointer; border-bottom: 1px solid var(--vscode-widget-border, rgba(128,128,128,.35));
+        background: var(--vscode-sideBarSectionHeader-background, transparent); }
+    .llm-bar:hover { background: var(--vscode-list-hoverBackground, rgba(128,128,128,.15)); }
+    .llm-bar:focus-visible { outline: 1px solid var(--vscode-focusBorder, #007acc); outline-offset: -1px; }
+    .llm-item { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; max-width: 100%; }
+    .llm-key { font-size: 10px; text-transform: uppercase; letter-spacing: .04em; color: var(--vscode-descriptionForeground, #999); flex-shrink: 0; }
+    .llm-val { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #llm-model { font-weight: 600; font-family: var(--vscode-editor-font-family, monospace); }
+    .llm-bar.llm-missing #llm-profile, .llm-bar.llm-missing #llm-model { color: var(--vscode-errorForeground, #f48771); }
     .chat-body { flex: 1; display: flex; flex-direction: column; padding: 8px; overflow: hidden; }
     .messages { flex: 1; overflow: auto; margin-bottom: 8px; }
     .message { padding: 8px; border-radius: 6px; margin-bottom: 6px; white-space: pre-wrap; word-wrap: break-word; }
@@ -787,6 +877,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 </style>
 </head>
 <body>
+<div class="llm-bar" id="llm-bar" role="button" tabindex="0" title="Active shai profile and LLM. Click to manage profiles.">
+    <span class="llm-item"><span class="llm-key">Profile</span><span class="llm-val" id="llm-profile">…</span></span>
+    <span class="llm-item"><span class="llm-key">LLM</span><span class="llm-val" id="llm-model">…</span></span>
+</div>
 <div class="tab-bar" id="tab-bar"></div>
 <div class="chat-body">
 <div class="messages" id="messages"></div>
@@ -850,42 +944,133 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const prompt = document.getElementById('prompt');
     const messages = document.getElementById('messages');
     const streamingStatus = document.getElementById('streaming-status');
-    let lastAssistantEl = null;
-    let accumulatedText = ''; // Track raw text separately for streaming
+
+    // --- Active profile / LLM header ---
+    const llmBar = document.getElementById('llm-bar');
+    const llmProfile = document.getElementById('llm-profile');
+    const llmModel = document.getElementById('llm-model');
+
+    function renderActiveProfile(msg) {
+        if (!llmBar || !llmProfile || !llmModel) { return; }
+        const where = msg.configPath ? ('\\n' + msg.configPath) : '';
+        if (msg.error || !msg.profile) {
+            llmBar.classList.add('llm-missing');
+            llmProfile.textContent = 'none';
+            llmModel.textContent = '—';
+            llmBar.title = 'No usable shai profile: ' + (msg.error || 'unknown error') + where + '\\nClick to configure a profile.';
+            return;
+        }
+        const p = msg.profile;
+        llmBar.classList.remove('llm-missing');
+        llmProfile.textContent = p.name;
+        llmModel.textContent = p.model || '(no model)';
+        llmBar.title = 'shai CLI uses profile ' + (p.index + 1) + ' of ' + p.total
+            + '\\nProvider: ' + p.providerLabel + ' (' + p.provider + ')'
+            + '\\nModel: ' + (p.model || '(none)')
+            + (p.endpoint ? '\\nEndpoint: ' + p.endpoint : '')
+            + where
+            + '\\nClick to manage profiles.';
+    }
+    llmBar?.addEventListener('click', () => vscode.postMessage({ type: 'shai-auth' }));
+    llmBar?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); vscode.postMessage({ type: 'shai-auth' }); }
+    });
 
     // --- Tab management ---
+    // Every chat tab owns its messages AND its own request area: draft text,
+    // attached files, running/STOP state, status line, options and context.
+    // The composer controls show the active tab's state; host messages carry
+    // a tabId so answers land in the tab that asked, even when it is hidden.
     let tabs = [];
     let activeTabId = null;
     let tabCounter = 0;
+    let currentContextId = 'default'; // context given to new tabs
+    let hostContextId = 'default';    // context the extension currently has active
+
+    function getTab(id) { return tabs.find(t => t.id === id) || null; }
+    function activeTab() { return getTab(activeTabId); }
+    // Tab a host message is for (the active tab when it names none)
+    function targetTab(msg) { return (msg && msg.tabId && getTab(msg.tabId)) || activeTab(); }
+    // Where a tab's messages live: the visible list when active, else its own store
+    function containerOf(tab) { return (!tab || tab.id === activeTabId) ? messages : tab.store; }
+    function moveChildren(from, to) { while (from.firstChild) { to.appendChild(from.firstChild); } }
 
     function addTab() {
         tabCounter++;
         const id = 'tab-' + Date.now() + '-' + tabCounter;
-        tabs.push({ id: id, label: 'Chat ' + tabCounter, html: '' });
+        tabs.push({
+            id: id,
+            label: 'Chat ' + tabCounter,
+            store: document.createElement('div'),
+            draft: '',
+            attachments: [],
+            running: false,
+            runStartedAt: 0,
+            streamState: 'idle',
+            statusOverride: null,
+            noExtraContext: noExtraContextCb ? noExtraContextCb.checked : true,
+            autopilot: autopilotCb ? autopilotCb.checked : true,
+            contextId: currentContextId,
+            lastAssistantEl: null,
+            accumulatedText: '',
+        });
         activateTab(id);
     }
 
-    function activateTab(id) {
-        if (activeTabId) {
-            const cur = tabs.find(t => t.id === activeTabId);
-            if (cur) cur.html = messages.innerHTML;
+    // Save the composer controls into the tab before it is hidden
+    function saveComposer(tab) {
+        tab.draft = prompt ? prompt.value : '';
+        if (noExtraContextCb) { tab.noExtraContext = noExtraContextCb.checked; }
+        if (autopilotCb) { tab.autopilot = autopilotCb.checked; }
+    }
+
+    // Show the tab's own request area in the composer controls
+    function loadComposer(tab) {
+        if (prompt) { prompt.value = tab.draft || ''; }
+        if (noExtraContextCb) { noExtraContextCb.checked = !!tab.noExtraContext; }
+        if (autopilotCb) { autopilotCb.checked = !!tab.autopilot; }
+        selectContextOption(tab.contextId);
+        if (tab.contextId !== hostContextId) {
+            hostContextId = tab.contextId;
+            vscode.postMessage({ type: 'switchContext', id: tab.contextId });
         }
-        activeTabId = id;
-        const tab = tabs.find(t => t.id === id);
-        messages.innerHTML = tab ? tab.html : '';
-        lastAssistantEl = null;
-        accumulatedText = '';
+        renderAttachments();
+        renderRunning();
+        renderStreamingStatus();
+    }
+
+    function activateTab(id) {
+        const next = getTab(id);
+        if (!next) { return; }
+        const cur = activeTab();
+        if (cur && cur.id !== id) {
+            saveComposer(cur);
+            moveChildren(messages, cur.store);
+        }
+        if (!cur || cur.id !== id) {
+            activeTabId = id;
+            moveChildren(next.store, messages);
+        }
+        loadComposer(next);
         renderTabs();
+        messages.scrollTop = messages.scrollHeight;
+        prompt?.focus();
     }
 
     function closeTab(id) {
         if (tabs.length <= 1) return;
         const idx = tabs.findIndex(t => t.id === id);
         if (idx === -1) return;
-        tabs.splice(idx, 1);
+        const tab = tabs[idx];
+        if (tab.running) {
+            vscode.postMessage({ type: 'stop', tabId: tab.id });
+        }
         if (activeTabId === id) {
-            activateTab(tabs[Math.min(idx, tabs.length - 1)].id);
-        } else { renderTabs(); }
+            // Show a neighbour first, so the closing tab's messages leave the view
+            activateTab(tabs[idx + 1 < tabs.length ? idx + 1 : idx - 1].id);
+        }
+        tabs.splice(tabs.indexOf(tab), 1);
+        renderTabs();
     }
 
     function renderTabs() {
@@ -893,6 +1078,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         tabs.forEach(tab => {
             const el = document.createElement('div');
             el.className = 'tab' + (tab.id === activeTabId ? ' active' : '');
+            if (tab.running) {
+                const busy = document.createElement('span');
+                busy.className = 'tab-busy';
+                busy.title = 'shai is working in this chat';
+                el.appendChild(busy);
+            }
             const lbl = document.createElement('span');
             lbl.textContent = tab.label;
             el.appendChild(lbl);
@@ -908,9 +1099,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         });
     }
 
-    addTab(); // Start with one tab
-
-    function appendMessage(text, cls) {
+    // Append a message to a tab (the active tab when none is given)
+    function appendMessage(text, cls, tab) {
         const el = document.createElement('div');
         el.className = 'message ' + cls;
         const content = document.createElement('div');
@@ -921,7 +1111,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         ts.className = 'message-timestamp';
         ts.textContent = new Date().toLocaleTimeString();
         el.appendChild(ts);
-        messages.appendChild(el);
+        containerOf(tab).appendChild(el);
         // Auto-scroll to bottom when new message is added
         messages.scrollTop = messages.scrollHeight;
         return el;
@@ -1158,33 +1348,40 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         return out;
     }
 
-    // Track last received message to prevent duplication
-    let lastReceivedMessage = '';
-    // Track whether we're currently streaming a message to prevent duplicates
-    let isStreaming = false;
-
     const composer = document.getElementById('composer');
     const busyText = document.getElementById('busy-text');
-    let isRunning = false;
-    let runStartedAt = 0;
-    let runTimer = null;
+    let runTimer = null; // ticks the elapsed time of the active tab's request
+
+    function isActiveRunning() {
+        const tab = activeTab();
+        return !!(tab && tab.running);
+    }
+
+    // Start / end a tab's request, then refresh what is shown.
+    function setRunning(tab, active) {
+        if (!tab) { return; }
+        tab.running = !!active;
+        if (tab.running) { tab.runStartedAt = Date.now(); }
+        if (tab.id === activeTabId) { renderRunning(); }
+        renderTabs();
+    }
 
     // Toggle the composer between "send" (arrow) and "running" (STOP square +
-    // spinning ring + pulsing border + elapsed time).
-    function setProcessing(active) {
-        isRunning = !!active;
+    // spinning ring + pulsing border + elapsed time), for the active tab.
+    function renderRunning() {
+        const tab = activeTab();
+        const running = !!(tab && tab.running);
         if (runTimer) { clearInterval(runTimer); runTimer = null; }
-        if (composer) { composer.classList.toggle('busy', isRunning); }
+        if (composer) { composer.classList.toggle('busy', running); }
         if (sendBtn) {
-            sendBtn.classList.toggle('running', isRunning);
-            sendBtn.title = isRunning ? 'Stop (Esc) – interrupt shai like Ctrl+C' : 'Send (Enter)';
-            sendBtn.setAttribute('aria-label', isRunning ? 'Stop' : 'Send');
+            sendBtn.classList.toggle('running', running);
+            sendBtn.title = running ? 'Stop (Esc) – interrupt shai like Ctrl+C' : 'Send (Enter)';
+            sendBtn.setAttribute('aria-label', running ? 'Stop' : 'Send');
         }
-        if (isRunning) {
-            runStartedAt = Date.now();
+        if (running) {
             const tick = () => {
                 if (busyText) {
-                    busyText.textContent = 'shai is working… ' + Math.floor((Date.now() - runStartedAt) / 1000) + 's';
+                    busyText.textContent = 'shai is working… ' + Math.floor((Date.now() - tab.runStartedAt) / 1000) + 's';
                 }
             };
             tick();
@@ -1195,19 +1392,22 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     function updateEmptyState() {
         if (sendBtn) {
-            sendBtn.classList.toggle('empty', !isRunning && !(prompt.value || '').trim() && attachments.length === 0);
+            const tab = activeTab();
+            const files = tab ? tab.attachments.length : 0;
+            sendBtn.classList.toggle('empty', !isActiveRunning() && !(prompt.value || '').trim() && files === 0);
         }
     }
 
-    // --- Attachments ("+" menu, chips, drag & drop) ---
+    // --- Attachments ("+" menu, chips, drag & drop), kept per tab ---
     const attachBtn = document.getElementById('attach');
     const attachMenu = document.getElementById('attach-menu');
     const attachChips = document.getElementById('attach-chips');
-    let attachments = []; // [{ uri, name }]
 
     function renderAttachments() {
         if (!attachChips) { return; }
         attachChips.innerHTML = '';
+        const tab = activeTab();
+        const attachments = tab ? tab.attachments : [];
         attachments.forEach((a, idx) => {
             const chip = document.createElement('span');
             chip.className = 'attach-chip';
@@ -1232,13 +1432,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         updateEmptyState();
     }
 
-    function addAttachments(files) {
+    function addAttachments(files, tab) {
+        if (!tab) { return; }
         (files || []).forEach(f => {
-            if (f && f.uri && !attachments.some(a => a.uri === f.uri)) {
-                attachments.push({ uri: f.uri, name: f.name || f.uri });
+            if (f && f.uri && !tab.attachments.some(a => a.uri === f.uri)) {
+                tab.attachments.push({ uri: f.uri, name: f.name || f.uri });
             }
         });
-        renderAttachments();
+        if (tab.id === activeTabId) { renderAttachments(); }
     }
 
     function setMenuOpen(open) {
@@ -1260,7 +1461,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         const item = e.target.closest('.menu-item');
         if (!item) { return; }
         setMenuOpen(false);
-        vscode.postMessage({ type: item.getAttribute('data-attach') });
+        vscode.postMessage({ type: item.getAttribute('data-attach'), tabId: activeTabId });
     });
     attachMenu?.addEventListener('keydown', (e) => {
         const items = Array.prototype.slice.call(attachMenu.querySelectorAll('.menu-item'));
@@ -1287,15 +1488,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             composer.classList.remove('drag-over');
             const uris = e.dataTransfer ? droppedUris(e.dataTransfer) : [];
             if (uris.length > 0) {
-                vscode.postMessage({ type: 'dropUris', uris: uris });
+                vscode.postMessage({ type: 'dropUris', uris: uris, tabId: activeTabId });
             }
         });
     }
 
+    // Stop the active tab's request (other tabs keep running)
     function requestStop() {
-        if (!isRunning) { return; }
+        const tab = activeTab();
+        if (!tab || !tab.running) { return; }
         if (busyText) { busyText.textContent = 'Stopping…'; }
-        vscode.postMessage({ type: 'stop', tabId: activeTabId });
+        vscode.postMessage({ type: 'stop', tabId: tab.id });
     }
 
     // --- Streaming status indicator (Req 5.1-5.6) ---
@@ -1320,21 +1523,28 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         completed: 'Completed',
         failed: 'Failed',
     };
-    let streamState = 'idle';
-
+    // Show the active tab's streaming status
     function renderStreamingStatus() {
+        const tab = activeTab();
         if (streamingStatus) {
-            streamingStatus.textContent = STREAM_LABELS[streamState] || '';
-            streamingStatus.className = 'streaming-status streaming-status-' + streamState;
+            if (tab && tab.statusOverride) {
+                streamingStatus.textContent = tab.statusOverride;
+                streamingStatus.className = 'streaming-status streaming-status-failed';
+            } else {
+                const state = tab ? tab.streamState : 'idle';
+                streamingStatus.textContent = STREAM_LABELS[state] || '';
+                streamingStatus.className = 'streaming-status streaming-status-' + state;
+            }
         }
         // The button stays clickable while running: it acts as STOP then.
     }
 
-    // Apply a streaming event: advance the state machine, then layer the
-    // indicator on top of the existing setProcessing behavior.
-    function applyStreamEvent(event) {
-        streamState = nextStreamState(streamState, event);
-        renderStreamingStatus();
+    // Apply a streaming event to a tab's state machine.
+    function applyStreamEvent(tab, event) {
+        if (!tab) { return; }
+        tab.streamState = nextStreamState(tab.streamState, event);
+        tab.statusOverride = null;
+        if (tab.id === activeTabId) { renderStreamingStatus(); }
     }
 
     // Play a completion sound (two tones: high then low)
@@ -1376,32 +1586,36 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         }
     }
 
+    // Send the active tab's request
     function submitPrompt() {
-        if (isRunning || !sendEnabled(streamState)) return;
+        const tab = activeTab();
+        if (!tab || tab.running || !sendEnabled(tab.streamState)) return;
         const value = (prompt.value || '').trim();
-        if (!value && attachments.length === 0) return;
-        const sent = attachments.slice();
-        const userEl = appendMessage(value, 'user');
+        if (!value && tab.attachments.length === 0) return;
+        const sent = tab.attachments.slice();
+        const userEl = appendMessage(value, 'user', tab);
         if (sent.length > 0) {
             const list = document.createElement('div');
             list.className = 'msg-attachments';
             list.textContent = sent.map(a => '📎 ' + a.name).join('   ');
             userEl.insertBefore(list, userEl.querySelector('.message-timestamp'));
         }
-        vscode.postMessage({ type: 'chat-prompt', message: value, attachments: sent.map(a => a.uri), tabId: activeTabId, noExtraContext: noExtraContextCb?.checked || false, autopilot: autopilotCb?.checked || false });
+        tab.noExtraContext = noExtraContextCb ? noExtraContextCb.checked : false;
+        tab.autopilot = autopilotCb ? autopilotCb.checked : false;
+        vscode.postMessage({ type: 'chat-prompt', message: value, attachments: sent.map(a => a.uri), tabId: tab.id, contextId: tab.contextId, noExtraContext: tab.noExtraContext, autopilot: tab.autopilot });
         prompt.value = '';
-        attachments = [];
+        tab.draft = '';
+        tab.attachments = [];
         renderAttachments();
-        setProcessing(true);
-        applyStreamEvent('submit');
-        lastAssistantEl = null;
-        lastReceivedMessage = '';
-        isStreaming = true;
+        tab.lastAssistantEl = null;
+        tab.accumulatedText = '';
+        setRunning(tab, true);
+        applyStreamEvent(tab, 'submit');
     }
 
-    // SEND button doubles as STOP while shai is running
+    // SEND button doubles as STOP while shai is running in this tab
     sendBtn?.addEventListener('click', () => {
-        if (isRunning) { requestStop(); } else { submitPrompt(); }
+        if (isActiveRunning()) { requestStop(); } else { submitPrompt(); }
     });
 
     // ENTER sends, ESC interrupts a running request
@@ -1409,26 +1623,57 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         if (event.key === 'Enter' && !event.shiftKey) {
             event.preventDefault(); // Prevent default new line behavior
             submitPrompt();
-        } else if (event.key === 'Escape' && isRunning) {
+        } else if (event.key === 'Escape' && isActiveRunning()) {
             event.preventDefault();
             requestStop();
         }
     });
-    prompt?.addEventListener('input', updateEmptyState);
+    prompt?.addEventListener('input', () => {
+        const tab = activeTab();
+        if (tab) { tab.draft = prompt.value; }
+        updateEmptyState();
+    });
+    noExtraContextCb?.addEventListener('change', () => {
+        const tab = activeTab();
+        if (tab) { tab.noExtraContext = noExtraContextCb.checked; }
+    });
+    autopilotCb?.addEventListener('change', () => {
+        const tab = activeTab();
+        if (tab) { tab.autopilot = autopilotCb.checked; }
+    });
 
+    // Clear the active tab's conversation
     clearBtn?.addEventListener('click', () => {
         messages.innerHTML = '';
-        lastAssistantEl = null;
-        accumulatedText = '';
-        const tab = tabs.find(t => t.id === activeTabId);
-        if (tab) tab.html = '';
+        const tab = activeTab();
+        if (tab) {
+            tab.lastAssistantEl = null;
+            tab.accumulatedText = '';
+        }
         vscode.postMessage({ type: 'clear', tabId: activeTabId });
     });
 
-    // Handle context selector change
+    // Select an option of the context selector, adding it when missing
+    function selectContextOption(id, label) {
+        if (!contextSelector || !id) { return; }
+        const hasOption = Array.prototype.some.call(contextSelector.options, (opt) => opt.value === id);
+        if (!hasOption) {
+            const opt = document.createElement('option');
+            opt.value = id;
+            opt.textContent = label || id;
+            contextSelector.appendChild(opt);
+        }
+        contextSelector.value = id;
+    }
+
+    // The context is chosen per tab
     contextSelector?.addEventListener('change', (event) => {
         const selectedId = event.target.value;
         if (selectedId) {
+            const tab = activeTab();
+            if (tab) { tab.contextId = selectedId; }
+            currentContextId = selectedId;
+            hostContextId = selectedId;
             vscode.postMessage({ type: 'switchContext', id: selectedId });
         }
     });
@@ -1485,101 +1730,98 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         }
     });
 
+    // Host messages are routed to the tab they name (msg.tabId), or to the
+    // active tab when they name none (e.g. the editor-panel variant).
     window.addEventListener('message', event => {
         const msg = event.data;
         if (!msg) return;
+        const tab = targetTab(msg);
         if (msg.type === 'stream') {
+            if (!tab) return;
             // Accumulate raw text and format it
-            if (!lastAssistantEl) {
-                lastAssistantEl = appendMessage('', 'assistant');
-                accumulatedText = '';
+            if (!tab.lastAssistantEl) {
+                tab.lastAssistantEl = appendMessage('', 'assistant', tab);
+                tab.accumulatedText = '';
             }
-            accumulatedText += msg.data;
-            setMessageContent(lastAssistantEl, formatMessage(accumulatedText));
+            tab.accumulatedText += msg.data;
+            setMessageContent(tab.lastAssistantEl, formatMessage(tab.accumulatedText));
             messages.scrollTop = messages.scrollHeight;
         } else if (msg.type === 'complete') {
+            if (!tab) return;
             if (msg.data) {
-                if (!lastAssistantEl) {
-                    lastAssistantEl = appendMessage(msg.data, 'assistant');
+                if (!tab.lastAssistantEl) {
+                    tab.lastAssistantEl = appendMessage(msg.data, 'assistant', tab);
                 } else {
-                    setMessageContent(lastAssistantEl, formatMessage(msg.data || accumulatedText));
+                    setMessageContent(tab.lastAssistantEl, formatMessage(msg.data || tab.accumulatedText));
                 }
             }
-            lastAssistantEl = null;
-            accumulatedText = '';
-            setProcessing(false);
-            applyStreamEvent('complete');
-            
+            tab.lastAssistantEl = null;
+            tab.accumulatedText = '';
+            setRunning(tab, false);
+            applyStreamEvent(tab, 'complete');
+
             // Play completion sound
             playCompletionSound();
         } else if (msg.type === 'streamingState') {
             // Host forwards a 'receiving' state while progress chunks stream. (Req 5.2)
-            if (msg.state === 'receiving') {
-                applyStreamEvent('progress');
+            if (tab && msg.state === 'receiving') {
+                applyStreamEvent(tab, 'progress');
             }
         } else if (msg.type === 'error') {
+            if (!tab) return;
             // Error text is run through formatMessage (escaping applied first).
-            const errEl = appendMessage('', 'assistant');
+            const errEl = appendMessage('', 'assistant', tab);
             setMessageContent(errEl, 'Error: ' + formatMessage(String(msg.data)));
-            lastAssistantEl = null;
-            accumulatedText = '';
-            setProcessing(false);
-            applyStreamEvent('error');
-            
+            tab.lastAssistantEl = null;
+            tab.accumulatedText = '';
+            setRunning(tab, false);
+            applyStreamEvent(tab, 'error');
+
             // Play completion sound even on error
             playCompletionSound();
         } else if (msg.type === 'stopped') {
-            if (isRunning) {
-                const el = appendMessage('', 'assistant');
+            if (!tab) return;
+            if (tab.running) {
+                const el = appendMessage('', 'assistant', tab);
                 setMessageContent(el, '<em>⏹ Interrupted by user.</em>');
             }
-            lastAssistantEl = null;
-            accumulatedText = '';
-            setProcessing(false);
-            streamState = 'idle';
-            renderStreamingStatus();
-            if (streamingStatus) {
-                streamingStatus.textContent = 'Stopped';
-                streamingStatus.className = 'streaming-status streaming-status-failed';
-            }
-        } else if (msg.type === 'clear') {
-            messages.innerHTML = '';
-            lastAssistantEl = null;
-            accumulatedText = '';
-            setProcessing(false);
+            tab.lastAssistantEl = null;
+            tab.accumulatedText = '';
+            tab.streamState = 'idle';
+            setRunning(tab, false);
+            tab.statusOverride = 'Stopped';
+            if (tab.id === activeTabId) { renderStreamingStatus(); }
+        } else if (msg.type === 'clear' || msg.type === 'clearChat') {
+            if (!tab) return;
+            containerOf(tab).innerHTML = '';
+            tab.lastAssistantEl = null;
+            tab.accumulatedText = '';
+            if (msg.type === 'clear') { setRunning(tab, false); }
             // Scroll to bottom after clearing (should be at top)
-            messages.scrollTop = 0;
+            if (tab.id === activeTabId) { messages.scrollTop = 0; }
         } else if (msg.type === 'clearStreaming') {
-            lastAssistantEl = null;
-            accumulatedText = '';
+            if (!tab) return;
+            tab.lastAssistantEl = null;
+            tab.accumulatedText = '';
         } else if (msg.type === 'restoreHistory') {
-            messages.innerHTML = '';
+            if (!tab) return;
+            containerOf(tab).innerHTML = '';
             msg.messages.forEach(m => {
-                appendMessage(m.message, m.type);
+                appendMessage(m.message, m.type, tab);
             });
             // Scroll to bottom after restoring history
             messages.scrollTop = messages.scrollHeight;
         } else if (msg.type === 'activeContext') {
+            // Context switched by the extension: it applies to the active tab
+            hostContextId = msg.id;
+            currentContextId = msg.id;
+            const cur = activeTab();
+            if (cur) { cur.contextId = msg.id; }
             if (contextBadge) {
                 contextBadge.textContent = '📌 ' + (msg.label || msg.id);
                 contextBadge.title = 'Active context: ' + msg.id;
             }
-            if (contextSelector) {
-                // Ensure an option for the active id exists before selecting it;
-                // otherwise setting .value silently fails and the selector desyncs
-                // from the badge (e.g. when activeContext arrives before contextList).
-                const hasOption = Array.prototype.some.call(
-                    contextSelector.options,
-                    (opt) => opt.value === msg.id
-                );
-                if (!hasOption) {
-                    const opt = document.createElement('option');
-                    opt.value = msg.id;
-                    opt.textContent = msg.label || msg.id;
-                    contextSelector.appendChild(opt);
-                }
-                contextSelector.value = msg.id;
-            }
+            selectContextOption(msg.id, msg.label);
         } else if (msg.type === 'contextList') {
             if (contextSelector) {
                 contextSelector.innerHTML = '';
@@ -1589,18 +1831,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
                     opt.textContent = c.label;
                     contextSelector.appendChild(opt);
                 });
-                if (msg.activeId) {
-                    contextSelector.value = msg.activeId;
-                }
+                const cur = activeTab();
+                selectContextOption((cur && cur.contextId) || msg.activeId);
             }
+        } else if (msg.type === 'activeProfile') {
+            renderActiveProfile(msg);
         } else if (msg.type === 'addTab') {
             addTab();
         } else if (msg.type === 'attachmentsAdded') {
-            addAttachments(msg.files);
-            prompt?.focus();
+            addAttachments(msg.files, tab);
+            if (tab && tab.id === activeTabId) { prompt?.focus(); }
         }
     });
 
+    addTab(); // Start with one tab
     vscode.postMessage({ type: 'ready' });
 })();
 </script>

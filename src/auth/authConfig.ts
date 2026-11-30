@@ -231,9 +231,15 @@ export const PROVIDER_LABELS: { id: string; label: string }[] = [
     { id: 'openai_compatible', label: 'OpenAI-compatible (custom URL)' },
 ];
 
-export function getAuthConfigPath(): string {
+/** File name of the shai auth configuration (in `~/.config/shai`). */
+export const AUTH_CONFIG_FILENAME = 'auth.config.json';
+/** Former file name, only read as a fallback when `auth.config.json` is absent. */
+export const LEGACY_AUTH_CONFIG_FILENAME = 'auth.config';
+
+/** Directory holding the shai configuration (`${XDG_CONFIG_HOME:-~/.config}/shai`). */
+function getShaiConfigDir(): string {
     // On Windows shai runs inside WSL: edit the config file it actually reads
-    // (\\wsl.localhost\<distro>\home\<user>\.config\shai\auth.config).
+    // (\\wsl.localhost\<distro>\home\<user>\.config\shai\auth.config.json).
     // Loaded lazily so this module stays importable without `vscode` (tests).
     if (os.platform() === 'win32') {
         try {
@@ -242,7 +248,7 @@ export function getAuthConfigPath(): string {
             if (wsl.shouldUseWSL()) {
                 const dir = wsl.getWSLShaiConfigDir();
                 if (dir) {
-                    return path.join(dir, 'auth.config');
+                    return dir;
                 }
             }
         } catch {
@@ -250,21 +256,31 @@ export function getAuthConfigPath(): string {
         }
     }
     const xdg = process.env.XDG_CONFIG_HOME;
-    const dir = xdg ? path.join(xdg, 'shai') : path.join(os.homedir(), '.config', 'shai');
-    return path.join(dir, 'auth.config');
+    return xdg ? path.join(xdg, 'shai') : path.join(os.homedir(), '.config', 'shai');
+}
+
+/** Path of the auth configuration: `~/.config/shai/auth.config.json`. */
+export function getAuthConfigPath(): string {
+    return path.join(getShaiConfigDir(), AUTH_CONFIG_FILENAME);
 }
 
 export function loadAuthConfig(): ShaiAuthConfig {
-    const p = getAuthConfigPath();
+    let p = getAuthConfigPath();
     if (!fs.existsSync(p)) {
-        return { providers: [], selected_provider: 0, mcp_configs: {} };
+        // Migration: profiles saved by older versions under `auth.config` are
+        // read once; the next save writes them to `auth.config.json`.
+        const legacy = path.join(path.dirname(p), LEGACY_AUTH_CONFIG_FILENAME);
+        if (!fs.existsSync(legacy)) {
+            return { providers: [], selected_provider: 0, mcp_configs: {} };
+        }
+        p = legacy;
     }
     const raw = fs.readFileSync(p, 'utf8');
     let data: ShaiAuthConfig;
     try {
         data = JSON.parse(raw) as ShaiAuthConfig;
     } catch {
-        throw new Error('Invalid auth.config (JSON).');
+        throw new Error(`Invalid ${path.basename(p)} (JSON).`);
     }
     if (!Array.isArray(data.providers)) {
         data.providers = [];
@@ -276,6 +292,53 @@ export function loadAuthConfig(): ShaiAuthConfig {
         data.mcp_configs = {};
     }
     return data;
+}
+
+/** What the chat header shows about the profile shai CLI will use. No secrets. */
+export interface ActiveProfileInfo {
+    /** 0-based index in `providers` */
+    index: number;
+    /** Number of profiles */
+    total: number;
+    /** Short display name, e.g. "#2 · OVHcloud AI Endpoints" */
+    name: string;
+    /** Provider id, e.g. "ovhcloud" */
+    provider: string;
+    /** Provider display label, e.g. "OVHcloud AI Endpoints" */
+    providerLabel: string;
+    /** Model id, e.g. "Qwen3-32B" */
+    model: string;
+    /** Base URL of the endpoint, when the profile sets one (*_BASE_URL) */
+    endpoint?: string;
+}
+
+/**
+ * Describe the active profile (`providers[selected_provider]`), i.e. the LLM
+ * shai CLI uses. An out-of-range selection falls back to the first profile.
+ * Returns undefined when no profile is configured. Never exposes API keys.
+ */
+export function describeActiveProfile(config: ShaiAuthConfig): ActiveProfileInfo | undefined {
+    const providers = Array.isArray(config?.providers) ? config.providers : [];
+    const total = providers.length;
+    if (total === 0) {
+        return undefined;
+    }
+    const sel = config.selected_provider;
+    const index = Number.isInteger(sel) && sel >= 0 && sel < total ? sel : 0;
+    const p = providers[index] ?? ({} as ProviderConfig);
+    const provider = (p.provider || '').trim() || 'unknown';
+    const providerLabel = PROVIDER_LABELS.find(l => l.id === provider)?.label ?? provider;
+    const env = p.env_vars && typeof p.env_vars === 'object' ? p.env_vars : {};
+    const endpointKey = Object.keys(env).find(k => /_BASE_URL$/.test(k) && String(env[k] ?? '').trim());
+    return {
+        index,
+        total,
+        name: `#${index + 1} · ${providerLabel}`,
+        provider,
+        providerLabel,
+        model: (p.model || '').trim(),
+        endpoint: endpointKey ? String(env[endpointKey]).trim() : undefined,
+    };
 }
 
 export function saveAuthConfig(config: ShaiAuthConfig): void {

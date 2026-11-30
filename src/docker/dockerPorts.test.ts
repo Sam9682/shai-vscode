@@ -1,5 +1,5 @@
 import * as assert from 'assert';
-import { formatPortsLog, parseComposePsPorts, resolveComposeVars } from './dockerPorts';
+import { countRunningContainers, formatPortsLog, parseComposePsPorts, resolveComposeVars } from './dockerPorts';
 
 const app = {
   Name: 'opcp-openstack-simulator-app-0-5000',
@@ -35,6 +35,17 @@ describe('compose published ports', () => {
     assert.deepStrictEqual(parseComposePsPorts(''), []);
     assert.deepStrictEqual(parseComposePsPorts('WARN[0000] something'), []);
     assert.deepStrictEqual(parseComposePsPorts(JSON.stringify({ Name: 'x', Service: 'x', Publishers: null })), []);
+  });
+
+  it('counts running containers (NDJSON and array output)', () => {
+    const running = { ...app, State: 'running' };
+    const runningNginx = { ...nginx, State: 'running' };
+    const exited = { Name: 'job', Service: 'job', State: 'exited', Publishers: null };
+    assert.strictEqual(countRunningContainers(`${JSON.stringify(running)}\n${JSON.stringify(runningNginx)}\n`), 2);
+    assert.strictEqual(countRunningContainers(JSON.stringify([running, exited])), 1);
+    assert.strictEqual(countRunningContainers(JSON.stringify([exited])), 0);
+    assert.strictEqual(countRunningContainers(''), 0);
+    assert.strictEqual(countRunningContainers('WARN[0000] something'), 0);
   });
 
   it('formats a log block', () => {

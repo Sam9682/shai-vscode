@@ -79,13 +79,13 @@ The Deployments view in the sidebar discovers `docker-compose.yml` / `compose.ym
 
 ### Authentication
 
-Run `Shai: Profile configuration (auth.config)` to open the auth wizard. From there you can:
+Run `Shai: Profile configuration (auth.config.json)` to open the auth wizard. From there you can:
 
 - Add a new provider profile (API key, model, endpoint)
 - Activate or delete existing profiles
 - Supported providers: Anthropic (Claude), OpenAI, Mistral, OpenRouter, Ollama, OVHcloud AI Endpoints, OpenAI-compatible
 
-Profiles are stored in `~/.config/shai/auth.config` with `0600` permissions.
+Profiles are stored in `~/.config/shai/auth.config.json` with `0600` permissions.
 
 ## Commands
 
@@ -94,9 +94,9 @@ Profiles are stored in `~/.config/shai/auth.config` with `0600` permissions.
 | `Shai: Open Chat` | Open the chat panel |
 | `Shai: Clear Chat` | Clear chat history for the active context |
 | `Shai: Show Internal Reasoning` | Open the reasoning panel |
-| `Shai: Profile configuration (auth.config)` | Open the auth wizard |
+| `Shai: Profile configuration (auth.config.json)` | Open the auth wizard |
 | `Shai: Open context editor` | Open the context editor |
-| `Shai: Open Deployments` | Open the Docker deployments panel |
+| `Shai: Open Docker Deployment by AI Agent` | Open the Docker deployment panel |
 
 ## Architecture
 

@@ -3,9 +3,7 @@ import { DockerController } from '../docker/dockerController';
 import { isDaemonUnavailableOutput } from '../docker/dockerDaemon';
 import { formatPortsLog } from '../docker/dockerPorts';
 import { ChatController } from '../chat/controller';
-import { PREDEFINED_CONTEXTS } from '../context/contextManager';
 import { buildPrompt } from '../context/promptBuilder';
-import { getShaiWorkingDir } from '../chat/streaming';
 
 export class DeploymentsViewProvider implements vscode.WebviewViewProvider {
     public static readonly viewType = 'shai-deployments-view';
@@ -29,6 +27,13 @@ export class DeploymentsViewProvider implements vscode.WebviewViewProvider {
         };
 
         webviewView.webview.html = this.getHtmlContent(webviewView.webview);
+
+        // Re-read the real Docker state each time the view is shown again
+        webviewView.onDidChangeVisibility(() => {
+            if (webviewView.visible) {
+                void this.handleReady(webviewView.webview);
+            }
+        });
 
         webviewView.webview.onDidReceiveMessage(async (message) => {
             if (!this._view) {
@@ -64,6 +69,16 @@ export class DeploymentsViewProvider implements vscode.WebviewViewProvider {
             file.services = await this._dockerController.parseComposeServices(file.filePath);
         }
         webview.postMessage({ type: 'composeFiles', files });
+
+        // The status shown must reflect what Docker actually runs, not only
+        // what this panel remembers: ask Docker for each compose file.
+        await Promise.all(files.map(f => this.postRealStatus(f.filePath, webview)));
+    }
+
+    /** Ask Docker for the real state of a compose file and send it to the webview. */
+    private async postRealStatus(filePath: string, webview: vscode.Webview): Promise<void> {
+        const { status, ports } = await this._dockerController.refreshStatus(filePath);
+        webview.postMessage({ type: 'status', file: filePath, status, ports });
     }
 
     private async handleDeploy(filePath: string, webview: vscode.Webview): Promise<void> {
@@ -83,7 +98,7 @@ export class DeploymentsViewProvider implements vscode.WebviewViewProvider {
 
         // Make sure the Docker engine is up before involving Shai or compose
         if (!(await this.ensureDockerRunning(webview))) {
-            webview.postMessage({ type: 'deployResult', success: false, exitCode: -1 });
+            webview.postMessage({ type: 'deployResult', file: filePath, success: false, exitCode: -1 });
             return;
         }
 
@@ -123,15 +138,17 @@ export class DeploymentsViewProvider implements vscode.WebviewViewProvider {
 
         webview.postMessage({
             type: 'deployResult',
+            file: filePath,
             success: result.success,
             exitCode: result.exitCode,
         });
 
-        // Show the host ports the deployed containers listen on
-        if (result.success) {
-            const ports = await this._dockerController.getPublishedPorts(filePath);
-            webview.postMessage({ type: 'log', data: `\n${formatPortsLog(ports)}` });
-            webview.postMessage({ type: 'ports', file: filePath, ports });
+        // Whatever `up` returned, show what Docker actually runs (e.g. the
+        // containers may already have been started by Shai or a terminal).
+        const real = await this._dockerController.refreshStatus(filePath);
+        webview.postMessage({ type: 'status', file: filePath, status: real.status, ports: real.ports });
+        if (real.status === 'running') {
+            webview.postMessage({ type: 'log', data: `\n${formatPortsLog(real.ports)}` });
         }
     }
 
@@ -218,10 +235,11 @@ export class DeploymentsViewProvider implements vscode.WebviewViewProvider {
     }
 
     /**
-     * Send a message to Shai using the "docker-compose" predefined context.
-     * The user message is: the predefined docker-compose context systemPrompt
-     * (from PREDEFINED_CONTEXTS in contextManager.ts) + the actionMessage.
-     * The prompt is built using the docker-compose context conversation history.
+     * Send a Deploy/Stop request to Shai using the "docker-compose" context.
+     * To fit small-context LLMs the prompt is kept minimal: the context's
+     * system prompt + the action message only. No conversation history
+     * (summary / recent turns), no ALWAYS_PRE_CONTEXT, and the system prompt
+     * is not repeated in the user message.
      */
     private async askShaiWithDockerComposeContext(actionMessage: string, webview: vscode.Webview): Promise<void> {
         if (!this._chatController) {
@@ -230,31 +248,27 @@ export class DeploymentsViewProvider implements vscode.WebviewViewProvider {
 
         const dockerComposeCtx = this._chatController.getContextManager('docker-compose');
 
-        // Always use the predefined context value from contextManager.ts
-        const predefined = PREDEFINED_CONTEXTS.find(c => c.id === 'docker-compose');
-        const contextValue = predefined?.systemPrompt || '';
-
-        // The message sent to Shai is the predefined context value + the action message
-        const message = contextValue ? `${contextValue} ${actionMessage}` : actionMessage;
-
-        // The system prompt used in the prompt envelope is the one persisted
-        // in the docker-compose context (which the user may have customised)
+        // The system prompt persisted in the docker-compose context (which the
+        // user may have customised)
         const systemPrompt = dockerComposeCtx.getSystemPrompt();
 
         try {
             const enrichedMessage = buildPrompt(
-                dockerComposeCtx.getSummary(),
-                dockerComposeCtx.getRecentTurns(),
-                message,
+                '',
+                [],
+                actionMessage,
                 systemPrompt,
-                getShaiWorkingDir()
+                undefined,
+                { includePreContext: false }
             );
 
             const onProgress = (progress: any) => {
                 if (progress.type === 'complete') {
                     const answer = (progress.data || '').trim();
+                    // Keep a trace in the docker-compose context, but only a
+                    // short answer so that its chat history stays small.
                     dockerComposeCtx.addTurn('user', actionMessage);
-                    dockerComposeCtx.addTurn('assistant', answer);
+                    dockerComposeCtx.addTurn('assistant', DeploymentsViewProvider.shorten(answer));
                     webview.postMessage({ type: 'log', data: `[Shai] ${answer}\n` });
                 } else if (progress.type === 'progress') {
                     webview.postMessage({ type: 'log', data: progress.data || '' });
@@ -265,11 +279,24 @@ export class DeploymentsViewProvider implements vscode.WebviewViewProvider {
                 .getStreamingSession('docker-compose')
                 .executeCommandWithStreaming(enrichedMessage, onProgress, this._chatController.getInteractionMode('docker-compose'));
         } catch (err: any) {
+            const raw = err?.message || String(err);
+            const hint = /E2BIG/.test(raw)
+                ? ' (the request sent to Shai was too long for the command line; the deployment continues without Shai)'
+                : ' (the deployment continues without Shai)';
             webview.postMessage({
                 type: 'log',
-                data: `[Shai Error] ${err?.message || String(err)}\n`,
+                data: `[Shai Error] ${raw}${hint}\n`,
             });
         }
+    }
+
+    /** Max length of a Shai answer stored in the docker-compose context. */
+    private static readonly MAX_STORED_ANSWER = 500;
+
+    /** Truncate a Shai answer before storing it in the context history. */
+    private static shorten(answer: string): string {
+        const max = DeploymentsViewProvider.MAX_STORED_ANSWER;
+        return answer.length <= max ? answer : `${answer.slice(0, max)}… [truncated]`;
     }
 
     /** Extract the parent folder from a file path for display. */
@@ -295,19 +322,29 @@ export class DeploymentsViewProvider implements vscode.WebviewViewProvider {
 
         webview.postMessage({
             type: 'stopResult',
+            file: filePath,
             success: result.success,
         });
+
+        // Show what Docker actually runs after the stop
+        await this.postRealStatus(filePath, webview);
     }
 
     public static openPanel(extensionUri: vscode.Uri, dockerController: DockerController, chatController?: ChatController) {
         const panel = vscode.window.createWebviewPanel(
             DeploymentsViewProvider.viewType,
-            'Docker Deployments',
+            'Docker Deployment by AI Agent',
             vscode.ViewColumn.One,
             { enableScripts: true, localResourceRoots: [extensionUri] }
         );
         const provider = new DeploymentsViewProvider(extensionUri, dockerController, chatController);
         panel.webview.html = provider.getHtmlContent(panel.webview);
+        // Re-read the real Docker state each time the panel is shown again
+        panel.onDidChangeViewState(e => {
+            if (e.webviewPanel.visible) {
+                void provider.handleReady(panel.webview);
+            }
+        });
         panel.webview.onDidReceiveMessage(async (message) => {
             const webview = panel.webview;
             switch (message.type) {
@@ -338,7 +375,7 @@ export class DeploymentsViewProvider implements vscode.WebviewViewProvider {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Docker Deployments</title>
+    <title>Docker Deployment by AI Agent</title>
     <style>
         body {
             margin: 0;
@@ -403,11 +440,43 @@ export class DeploymentsViewProvider implements vscode.WebviewViewProvider {
             white-space: nowrap;
         }
 
-        .status-idle       { background: var(--vscode-badge-background); color: var(--vscode-badge-foreground); }
-        .status-deploying   { background: var(--vscode-progressBar-background); color: #fff; }
+        /* idle = not running: orange, so it does not look like a healthy state */
+        .status-idle       { background: #d9822b; color: #fff; }
+        .status-deploying   { background: var(--vscode-progressBar-background, #0e70c0); color: #fff; }
         .status-running     { background: var(--vscode-testing-iconPassed, #388a34); color: #fff; }
         .status-stopping    { background: var(--vscode-editorWarning-foreground, #cca700); color: #000; }
         .status-error       { background: var(--vscode-errorForeground, #f44747); color: #fff; }
+
+        /* Work in progress (deploying / stopping): same cues as the Shai chat panel —
+           a blinking dot and a spinning ring on the badge, a pulsing row. */
+        .status-badge.busy {
+            position: relative;
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+        }
+        .status-badge.busy .dot {
+            width: 6px; height: 6px; border-radius: 50%;
+            background: currentColor;
+            animation: shai-blink 1s ease-in-out infinite;
+        }
+        .status-badge.busy::after {
+            content: ''; position: absolute; inset: -3px; border-radius: 5px;
+            border: 2px solid transparent;
+            border-top-color: var(--vscode-progressBar-background, #0e70c0);
+            border-right-color: var(--vscode-progressBar-background, #0e70c0);
+            animation: shai-spin .9s linear infinite; pointer-events: none;
+        }
+        .file-item.busy { animation: shai-pulse 1.6s ease-in-out infinite; border-radius: 4px; }
+        @keyframes shai-spin { to { transform: rotate(360deg); } }
+        @keyframes shai-blink { 0%,100% { opacity: .25; } 50% { opacity: 1; } }
+        @keyframes shai-pulse {
+            0%,100% { box-shadow: 0 0 0 0 rgba(14,112,192,0); }
+            50% { box-shadow: 0 0 0 2px rgba(14,112,192,.45); }
+        }
+        @media (prefers-reduced-motion: reduce) {
+            .status-badge.busy .dot, .status-badge.busy::after, .file-item.busy { animation: none; }
+        }
 
         .file-actions button {
             background: var(--vscode-button-background);
@@ -563,16 +632,33 @@ export class DeploymentsViewProvider implements vscode.WebviewViewProvider {
                 nameSpan.textContent = f.fileName;
                 nameSpan.title = f.relativePath;
 
+                var busy = (status === 'deploying' || status === 'stopping');
+                if (busy) { li.className += ' busy'; }
+
                 var badge = document.createElement('span');
-                badge.className = 'status-badge status-' + status;
-                badge.textContent = status;
+                badge.className = 'status-badge status-' + status + (busy ? ' busy' : '');
+                if (busy) {
+                    var dot = document.createElement('span');
+                    dot.className = 'dot';
+                    badge.appendChild(dot);
+                    badge.appendChild(document.createTextNode(status + '…'));
+                    badge.title = status === 'deploying'
+                        ? 'Deployment in progress (see Logs)'
+                        : 'Stopping in progress (see Logs)';
+                } else {
+                    badge.textContent = status;
+                }
 
                 var actions = document.createElement('span');
                 actions.className = 'file-actions';
 
                 var deployBtn = document.createElement('button');
                 deployBtn.textContent = 'Deploy';
-                deployBtn.disabled = (status === 'deploying' || status === 'stopping');
+                // Already running (or busy): deploying again is not allowed — Stop first
+                deployBtn.disabled = busy || status === 'running';
+                deployBtn.title = status === 'running'
+                    ? 'The application is already running. Stop it before deploying again.'
+                    : '';
                 deployBtn.addEventListener('click', function() {
                     vscode.postMessage({ type: 'deploy', file: f.filePath });
                     setStatus(f.filePath, 'deploying');
@@ -693,20 +779,35 @@ export class DeploymentsViewProvider implements vscode.WebviewViewProvider {
                     appendLog(msg.data || '');
                     break;
                 case 'deployResult':
-                    // Find which file this result is for based on current deploying status
-                    for (var fp in fileStatuses) {
-                        if (fileStatuses[fp] === 'deploying') {
-                            setStatus(fp, msg.success ? 'running' : 'error');
-                            break;
+                    if (msg.file) {
+                        setStatus(msg.file, msg.success ? 'running' : 'error');
+                    } else {
+                        // Older message without file: first file being deployed
+                        for (var fp in fileStatuses) {
+                            if (fileStatuses[fp] === 'deploying') {
+                                setStatus(fp, msg.success ? 'running' : 'error');
+                                break;
+                            }
                         }
                     }
                     break;
                 case 'stopResult':
-                    for (var sp in fileStatuses) {
-                        if (fileStatuses[sp] === 'stopping') {
-                            setStatus(sp, msg.success ? 'idle' : 'error');
-                            break;
+                    if (msg.file) {
+                        setStatus(msg.file, msg.success ? 'idle' : 'error');
+                    } else {
+                        for (var sp in fileStatuses) {
+                            if (fileStatuses[sp] === 'stopping') {
+                                setStatus(sp, msg.success ? 'idle' : 'error');
+                                break;
+                            }
                         }
+                    }
+                    break;
+                case 'status':
+                    // Real state read from Docker (docker compose ps)
+                    if (msg.file && msg.status) {
+                        runtimePorts[msg.file] = msg.ports || [];
+                        setStatus(msg.file, msg.status);
                     }
                     break;
                 case 'ports':
